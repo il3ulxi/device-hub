@@ -22,6 +22,9 @@ use std::sync::{Arc, Mutex};
 pub mod atk;
 #[doc(hidden)]
 pub mod lamzu;
+/// Logicool G (HID++ 2.0)。
+#[doc(hidden)]
+pub mod logitech;
 #[allow(dead_code)]
 mod mousefit;
 mod mousefit8;
@@ -53,6 +56,7 @@ fn driver_ready(kind: DriverKind) -> bool {
         DriverKind::Walkplay => true,
         DriverKind::Atk => true,
         DriverKind::Lamzu => true,
+        DriverKind::Logitech => true,
         DriverKind::Unsupported => false,
     }
 }
@@ -121,6 +125,14 @@ impl HubBackend for RealHub {
                     .map(str::to_string)
                     .unwrap_or_else(|| spec.name.into()),
             };
+            // ドライバがペア先の実機名を確定済みならそれを出す (受信機の既定名のままにしない)。
+            let name = self
+                .detected
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&id.0)
+                .map(|(_, n)| n.clone())
+                .unwrap_or(name);
             names.insert(id.0.clone(), name.clone());
             out.push(DeviceInfo {
                 id,
@@ -287,6 +299,9 @@ impl RealHub {
             DriverKind::Walkplay => Arc::new(walkplay::open(dev, info)?),
             DriverKind::Atk => Arc::new(atk::open(dev, info, events)?),
             DriverKind::Lamzu => Arc::new(lamzu::open(dev, info, events)?),
+            DriverKind::Logitech => {
+                Arc::new(logitech::open(dev, info, events, self.detected.clone())?)
+            }
             DriverKind::Unsupported => {
                 return Err(HubError::NotImplemented("このデバイスのドライバ"))
             }

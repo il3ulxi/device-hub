@@ -1,0 +1,19 @@
+# G502 X LIGHTSPEED (046d:c547 受信機経由, index 1) — logiread のディレクトリ (sector 0x0000, 255B)
+# desc: 01 03 01 05 02 0b 10 00 ff 0a 04  (format 3, profiles 5, ROM 2, buttons 11, sectors 16, sector 255)
+# 2026-12-20 取得。プロファイル 1-5 → セクタ 1-5、有効は 1 と 2。
+0000: 00 01 01 ff 00 02 01 ff 00 03 00 ff 00 04 00 ff
+0010: 00 05 00 ff ff ff ff ff ff ff ff ff ff ff ff ff
+0020: ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+0030: ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+0040: ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+0050: ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+0060: ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+0070: ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+0080: ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+0090: ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+00a0: ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+00b0: ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+00c0: ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+00d0: ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+00e0: ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+00f0: ff ff ff ff ff ff ff ff ff ff ff ff ff 82 32

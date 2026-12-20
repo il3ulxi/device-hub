@@ -265,6 +265,39 @@ pub const KNOWN: &[KnownDevice] = &[
         driver: DriverKind::Lamzu,
         verified: false,
     },
+    // ---------------------------------------------------------------- マウス (Logicool G / HID++ 2.0)
+    // 設定 IF = vendor collection FF00:0002 (HID++ long report 0x11)。docs/LOGITECH_G502X.md。
+    // G502 X LIGHTSPEED 有線 (USB ケーブル接続時、device index 0xFF)。読み取りは実機確認済み、
+    // 書き込みは未実装なので verified は false のまま。
+    KnownDevice {
+        vid: 0x046D,
+        pid: 0xC098,
+        usage_page: Some(0xFF00),
+        usage: Some(0x0002),
+        kind: DeviceKind::Mouse,
+        vendor: "Logicool",
+        model: "g502x-lightspeed",
+        name: "G502 X LIGHTSPEED",
+        transport: Transport::Wired,
+        driver: DriverKind::Logitech,
+        verified: false,
+    },
+    // LIGHTSPEED 受信機 (G502 X LIGHTSPEED 同梱)。中のマウスは device index 1。
+    // C547 は他機種 (キーボードを含む) の受信機にも使われる PID なので、表示名は
+    // ドライバが feature 0x0005 (DeviceName) で実機名に置き換える。
+    KnownDevice {
+        vid: 0x046D,
+        pid: 0xC547,
+        usage_page: Some(0xFF00),
+        usage: Some(0x0002),
+        kind: DeviceKind::Mouse,
+        vendor: "Logicool",
+        model: "lightspeed-c547",
+        name: "LIGHTSPEED 受信機",
+        transport: Transport::Wireless24G,
+        driver: DriverKind::Logitech,
+        verified: false,
+    },
 ];
 
 /// 列挙結果 (VID/PID/usage) に合う既知デバイス。`0xFFFF` のプレースホルダは一致しない。

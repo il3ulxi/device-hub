@@ -1,0 +1,19 @@
+# G502 X LIGHTSPEED (046d:c547 受信機経由, index 1) — logiread のユーザープロファイル 1 (sector 0x0001, 255B)
+# desc: 01 03 01 05 02 0b 10 00 ff 0a 04  (format 3, profiles 5, ROM 2, buttons 11, sectors 16, sector 255)
+# 2026-12-20 取得。出荷時のまま (ROM 0x0101 と CRC 欄以外同一)。USB 経由 (046d:c098) でも同じ内容。
+0000: 01 02 00 20 03 b0 04 40 06 60 09 80 0c ff ff ff
+0010: ff 00 ff ff ff ff ff ff ff ff ff ff 3c 00 2c 01
+0020: 80 01 00 01 80 01 00 02 80 01 00 04 80 01 00 08
+0030: 90 07 00 00 80 01 00 10 90 01 00 00 90 02 00 00
+0040: 90 0a 00 00 90 03 00 00 90 04 00 00 ff ff ff ff
+0050: ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+0060: ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+0070: ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+0080: ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+0090: ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+00a0: ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+00b0: ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+00c0: ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+00d0: 0f 00 00 00 00 00 00 00 64 00 00 0f 00 00 00 00
+00e0: 00 00 00 64 00 00 10 00 00 00 00 00 00 00 64 00
+00f0: 00 10 00 00 00 00 00 00 00 64 00 00 00 a4 98
