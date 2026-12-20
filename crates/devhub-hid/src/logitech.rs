@@ -6,7 +6,9 @@
 //! (THIRD_PARTY_NOTICES.md)。実機調査の記録は `docs/LOGITECH_G502X.md`。
 //!
 //! 開いただけでは何も書かない (モード・LED 制御権は読むだけ)。書き込みは
-//! `WRITES_ENABLED` が false の間は送信前に拒否する。
+//! `set_writes_enabled(true)` を呼ぶまで送信前に拒否する。書くときは、先に全セクタの
+//! 原本を `%APPDATA%\DeviceHub\logitech\<unit>\original` に保存し (上書きしない)、
+//! CRC を付けて書き、セクタ全体を読み戻して照合する。
 //!
 //! # 経路
 //!
@@ -37,10 +39,22 @@ use std::time::{Duration, Instant};
 pub const REPORT_SHORT: u8 = 0x10;
 pub const REPORT_LONG: u8 = 0x11;
 pub const LONG_LEN: usize = 20;
-/// 書き込み (プロファイル編集・プロファイル切替・モード変更) を有効にするか。
-/// 原本バックアップと全セクタの読み戻し照合が入るまでは false — `apply` と
-/// 書き込みを伴う action は送信前に拒否する。
-const WRITES_ENABLED: bool = false;
+/// 書き込み (プロファイル編集・プロファイル切替・モード変更・復元) を有効にするか。
+/// 既定は false — `apply` と書き込みを伴う action は送信前に拒否し、caps にも出さない。
+/// G502 X LIGHTSPEED で「読む → 書く → 読み戻して一致 → 抜き差し後も保持」を
+/// 確認するまでは、検証用 example が明示的に有効にしたときだけ書ける。
+static WRITES: AtomicBool = AtomicBool::new(false);
+
+/// 書き込みを有効/無効にする (ドライバを開く前に呼ぶ — caps は開いた時点で決まる)。
+pub fn set_writes_enabled(on: bool) {
+    WRITES.store(on, Ordering::Relaxed);
+}
+
+fn writes_enabled() -> bool {
+    WRITES.load(Ordering::Relaxed)
+}
+
+const WRITES_OFF: &str = "書き込み (この機種では実機確認が済むまで無効)";
 /// 有線直結の device index。
 pub const DEV_WIRED: u8 = 0xFF;
 /// LIGHTSPEED 受信機のペア枠 1。
@@ -955,12 +969,55 @@ impl<L: Link> Onboard<'_, L> {
         self.pp
             .request(self.idx, 6, &[s[0], s[1], 0, 0, len[0], len[1]])?;
         for chunk in data.chunks(16) {
-            let mut c = [0u8; 16];
+            // 宣言した長さを超える端数は、消去済みフラッシュと同じ 0xFF で埋める。
+            let mut c = [0xFFu8; 16];
             c[..chunk.len()].copy_from_slice(chunk);
             self.pp.request(self.idx, 7, &c)?;
         }
         self.pp.request(self.idx, 8, &[])?;
         Ok(())
+    }
+
+    /// セクタを書き、全体を読み戻してバイト単位で照合する。唯一の書き込み入口。
+    ///
+    /// - 長さがセクタサイズと違う、または末尾の CRC が合わないデータは送らない。
+    /// - いまの中身と同じなら何も書かない。
+    /// - 読み戻しが 1 バイトでも違えばエラー (再試行も自動復元もしない —
+    ///   原本は `original` フォルダにあり、復元は明示操作で行う)。
+    pub fn write_verified(&mut self, sector: u16, data: &[u8]) -> Result<(), PpError> {
+        if data.len() != self.sector_size || !sector_crc_ok(data) {
+            return Err(PpError::Io(format!(
+                "セクタ {sector:#06x}: 書き込むデータの長さか CRC が不正です (送っていません)"
+            )));
+        }
+        if sector >= 0x0100 {
+            return Err(PpError::Io(format!(
+                "セクタ {sector:#06x} は ROM 領域です (送っていません)"
+            )));
+        }
+        if self.read_sector(sector)? == data {
+            return Ok(());
+        }
+        self.write_sector(sector, data)?;
+        let back = self.read_sector(sector)?;
+        if back != data {
+            return Err(PpError::Io(format!(
+                "セクタ {sector:#06x}: 書き込み後の読み戻しが一致しません"
+            )));
+        }
+        Ok(())
+    }
+
+    /// セクタを 2 回読み、一致したものだけ返す (遅延応答の取り違えや読み取りの乱れ対策)。
+    pub fn read_sector_twice(&mut self, sector: u16) -> Result<Vec<u8>, PpError> {
+        let a = self.read_sector(sector)?;
+        let b = self.read_sector(sector)?;
+        if a != b {
+            return Err(PpError::Io(format!(
+                "セクタ {sector:#06x}: 2 回の読み取りが一致しません"
+            )));
+        }
+        Ok(a)
     }
 }
 
@@ -977,6 +1034,8 @@ struct Feats {
     led: bool,
     /// 開いた時点の 0x8100 モード (1 = オンボード、2 = ホスト)。変更はしない。
     mode: Option<u8>,
+    /// 0x0003 の unit ID (16 進 8 桁)。原本バックアップのフォルダ名に使う。
+    unit: Option<String>,
 }
 
 pub struct LogiDriver {
@@ -1244,6 +1303,12 @@ impl LogiDriver {
         // LED の有無は feature の有無だけで決める (制御権の変更は開いた時点ではしない)。
         f.led = matches!(pp.feature(feat::RGB_EFFECTS), Ok(Some(_)));
 
+        // 個体識別子 (0x0003 getDeviceInfo の [1..5])。
+        f.unit = pp
+            .call(feat::FW_VERSION, 0, &[])
+            .ok()
+            .map(|r| format!("{:02x}{:02x}{:02x}{:02x}", r[1], r[2], r[3], r[4]));
+
         // 名前 (0x0005) と FW (0x0003)。
         let name = read_name(&mut pp);
         let fw = read_fw(&mut pp);
@@ -1338,9 +1403,40 @@ impl LogiDriver {
         if l.current.raw == before && l.in_user {
             return Ok(());
         }
+        // 原本が全セクタ分そろってからでないと書かない。
+        self.ensure_backup()?;
         self.with_onboard("プロファイル書き込み", move |ob, desc| {
             commit(ob, desc, &l)
         })
+    }
+
+    /// この個体の原本バックアップ先。
+    pub fn original_dir(&self) -> HubResult<std::path::PathBuf> {
+        let unit = self
+            .feats
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .unit
+            .clone()
+            .ok_or(HubError::Unsupported(
+                "個体識別子 (0x0003) が読めないデバイス",
+            ))?;
+        backup_dir(&unit).ok_or(HubError::Unsupported("APPDATA が無い環境"))
+    }
+
+    /// 原本バックアップを取る (読み取りのみ・既存ファイルは上書きしない)。
+    /// 戻り値は (保存先, 今回保存した数, すでにあった数)。
+    pub fn ensure_backup(&self) -> HubResult<(std::path::PathBuf, usize, usize)> {
+        let dir = self.original_dir()?;
+        let d = dir.clone();
+        let (saved, kept) = self.with_onboard("原本バックアップ", move |ob, desc| {
+            let r = backup_original(ob, desc, &d)?;
+            if !backup_complete(desc, &d) {
+                return Err(PpError::Io("原本バックアップがそろっていません".into()));
+            }
+            Ok(r)
+        })?;
+        Ok((dir, saved, kept))
     }
 }
 
@@ -1430,32 +1526,131 @@ pub fn commit<L: Link>(
             let mut p = l.current.clone();
             p.raw.resize(size, 0xFF);
             p.seal();
-            ob.write_sector(target, &p.raw)?;
-            // 読み戻し検証 (フラッシュ書き込みの取りこぼし対策)。
-            let back = ob.read_sector(target)?;
-            if back != p.raw {
-                return Err(PpError::Io("書き込み後の読み戻しが一致しません".into()));
-            }
+            // 書き込みと全体の読み戻し照合 (フラッシュ書き込みの取りこぼし対策)。
+            ob.write_verified(target, &p.raw)?;
             e.sector = target;
             e.enabled = true;
         } else if e.sector >= 0x0100 {
-            let mut raw = ob.read_sector(e.sector)?;
-            if !sector_crc_ok(&raw) {
-                continue;
-            }
+            // ROM セクタは CRC 欄が 0 の機種がある (G502 X) ので、写すときに封をする。
+            let mut raw = ob.read_sector_twice(e.sector)?;
             raw.resize(size, 0xFF);
-            ob.write_sector(target, &raw)?;
+            seal_sector(&mut raw);
+            ob.write_verified(target, &raw)?;
             e.sector = target;
         }
     }
     let new_dir = build_directory(&dir, size);
     let need_dir = !l.dir_valid || dir != l.dir;
     if need_dir {
-        ob.write_sector(SECTOR_DIRECTORY, &new_dir)?;
+        ob.write_verified(SECTOR_DIRECTORY, &new_dir)?;
     }
     // 再読込: 現在プロファイルを選び直すとマウスが新しい中身で動く。
-    ob.pp.request(ob.idx, 3, &[0, l.active + 1])?;
+    // ホストモード中はプロファイルが効いていないので選び直さない (モードは変えない)。
+    let onboard = ob
+        .pp
+        .request(ob.idx, 2, &[])
+        .map(|m| m[0] == 1)
+        .unwrap_or(false);
+    if onboard {
+        ob.pp.request(ob.idx, 3, &[0, l.active + 1])?;
+    }
     Ok(())
+}
+
+/// 個体 1 台分の原本バックアップ先: `%APPDATA%\DeviceHub\logitech\<unit>\original`。
+/// `unit` は 0x0003 の unit ID (接続経路や USB ポートが変わっても同じ)。
+pub fn backup_dir(unit: &str) -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("APPDATA")?;
+    Some(
+        std::path::PathBuf::from(base)
+            .join("DeviceHub")
+            .join("logitech")
+            .join(unit)
+            .join("original"),
+    )
+}
+
+fn sector_file(dir: &std::path::Path, sector: u16) -> std::path::PathBuf {
+    dir.join(format!("sector-{sector:04x}.bin"))
+}
+
+/// 原本として保存するセクタ: ユーザー領域の全セクタ (ディレクトリ含む) と ROM プロファイル。
+pub fn backup_sectors(desc: &OnboardDesc) -> Vec<u16> {
+    let user = 0..desc.sector_count.max(desc.profile_count + 1) as u16;
+    let rom = (0..desc.profile_count_oob).map(rom_sector);
+    user.chain(rom).collect()
+}
+
+/// 全セクタを読み、まだ保存していないものだけ `dir` に書く。**既存のファイルは上書きしない**
+/// (最初に取ったものが原本)。戻り値は (今回保存した数, すでにあった数)。
+pub fn backup_original<L: Link>(
+    ob: &mut Onboard<'_, L>,
+    desc: &OnboardDesc,
+    dir: &std::path::Path,
+) -> Result<(usize, usize), PpError> {
+    let io = |e: std::io::Error| PpError::Io(format!("原本バックアップ: {e}"));
+    std::fs::create_dir_all(dir).map_err(io)?;
+    let (mut saved, mut kept) = (0, 0);
+    for sector in backup_sectors(desc) {
+        let path = sector_file(dir, sector);
+        if path.exists() {
+            kept += 1;
+            continue;
+        }
+        let data = ob.read_sector_twice(sector)?;
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(io)?;
+        f.write_all(&data).map_err(io)?;
+        f.sync_all().map_err(io)?;
+        saved += 1;
+    }
+    Ok((saved, kept))
+}
+
+/// 原本バックアップが全セクタ分そろっているか (長さも確認)。
+pub fn backup_complete(desc: &OnboardDesc, dir: &std::path::Path) -> bool {
+    backup_sectors(desc).iter().all(|&s| {
+        std::fs::metadata(sector_file(dir, s)).is_ok_and(|m| m.len() == desc.sector_size as u64)
+    })
+}
+
+/// 原本のユーザー領域 (ディレクトリ + 全セクタ) を書き戻す。ROM は書かない。
+/// 原本の CRC が合わないセクタ (未使用の 0xFF 埋めなど) は、今の中身が原本と違う場合だけ
+/// エラーにする (封のないデータは `write_verified` が送らないため)。
+pub fn restore_original<L: Link>(
+    ob: &mut Onboard<'_, L>,
+    desc: &OnboardDesc,
+    dir: &std::path::Path,
+) -> Result<usize, PpError> {
+    if !backup_complete(desc, dir) {
+        return Err(PpError::Io("原本バックアップがそろっていません".into()));
+    }
+    let mut written = 0;
+    // プロファイル → 最後にディレクトリ (途中で失敗しても指し先が先に正しくなる)。
+    let mut order: Vec<u16> = backup_sectors(desc)
+        .into_iter()
+        .filter(|&s| s < 0x0100)
+        .collect();
+    order.rotate_left(1);
+    for sector in order {
+        let data = std::fs::read(sector_file(dir, sector))
+            .map_err(|e| PpError::Io(format!("原本の読み込み: {e}")))?;
+        if ob.read_sector_twice(sector)? == data {
+            continue;
+        }
+        if !sector_crc_ok(&data) {
+            return Err(PpError::Io(format!(
+                "セクタ {sector:#06x}: 原本に CRC が無く、今の中身が原本と違います (書き戻していません)"
+            )));
+        }
+        ob.write_verified(sector, &data)?;
+        written += 1;
+    }
+    Ok(written)
 }
 
 fn read_name<L: Link>(pp: &mut Hidpp<L>) -> Option<String> {
@@ -1555,7 +1750,34 @@ fn build_caps(f: &Feats) -> Capabilities {
             live_readback: false,
         });
     }
-    if WRITES_ENABLED {
+    c.actions.push(
+        ActionSpec::new("backup_original", section::SYSTEM, "本体メモリの原本を保存").help(
+            "全セクタを読んで PC に保存します (読み取りのみ。保存済みの原本は上書きしません)",
+        ),
+    );
+    if writes_enabled() {
+        c.actions.push(
+            ActionSpec::new(
+                "restore_original",
+                section::SYSTEM,
+                "保存した原本に戻す",
+            )
+            .danger(
+                "本体メモリのプロファイルを、最初に保存した原本の内容で上書きします。よろしいですか?",
+            ),
+        );
+        if f.mode != Some(1) {
+            c.actions.push(
+                ActionSpec::new(
+                    "onboard_mode",
+                    section::SYSTEM,
+                    "オンボードモードに切り替える",
+                )
+                .danger(
+                    "マウスを本体メモリのプロファイルで動かします (今の DPI やボタンが本体メモリの内容に変わります)。よろしいですか?",
+                ),
+            );
+        }
         c.actions.push(
             ActionSpec::new(
                 "restore_profile",
@@ -1660,10 +1882,8 @@ impl DeviceDriver for LogiDriver {
     }
 
     fn apply(&self, change: &Change) -> HubResult<()> {
-        if !WRITES_ENABLED {
-            return Err(HubError::Unsupported(
-                "書き込み (原本バックアップと読み戻し照合の実装待ち)",
-            ));
+        if !writes_enabled() {
+            return Err(HubError::Unsupported(WRITES_OFF));
         }
         let (dmin, dmax) = self
             .caps()
@@ -1750,15 +1970,15 @@ impl DeviceDriver for LogiDriver {
     fn run_action(&self, id: &str, _file: Option<&std::path::Path>) -> HubResult<ActionOutcome> {
         match id {
             "restore_profile" => {
-                if !WRITES_ENABLED {
-                    return Err(HubError::Unsupported(
-                        "書き込み (原本バックアップと読み戻し照合の実装待ち)",
-                    ));
+                if !writes_enabled() {
+                    return Err(HubError::Unsupported(WRITES_OFF));
                 }
                 let l = self.load()?;
+                self.ensure_backup()?;
                 self.with_onboard("出荷時に戻す", |ob, desc| {
-                    let raw = ob.read_sector(rom_sector(l.active))?;
-                    if !sector_crc_ok(&raw) {
+                    let raw = ob.read_sector_twice(rom_sector(l.active))?;
+                    // ROM は CRC 欄が 0 の機種がある (G502 X) — CRC ではなく中身で判定する。
+                    if !(1..=8).contains(&raw[prof::REPORT_RATE]) {
                         return Err(PpError::Io("ROM プロファイルが読めません".into()));
                     }
                     let mut l2 = l.clone();
@@ -1767,6 +1987,50 @@ impl DeviceDriver for LogiDriver {
                 })?;
                 Ok(ActionOutcome {
                     message: Some("プロファイルを出荷時の内容に戻しました".into()),
+                    reload: true,
+                })
+            }
+            "backup_original" => {
+                let (dir, saved, kept) = self.ensure_backup()?;
+                Ok(ActionOutcome {
+                    message: Some(format!(
+                        "原本を保存しました (新規 {saved}・保存済み {kept}): {}",
+                        dir.display()
+                    )),
+                    reload: false,
+                })
+            }
+            "restore_original" => {
+                if !writes_enabled() {
+                    return Err(HubError::Unsupported(WRITES_OFF));
+                }
+                let dir = self.original_dir()?;
+                let n = self.with_onboard("原本に戻す", move |ob, desc| {
+                    restore_original(ob, desc, &dir)
+                })?;
+                Ok(ActionOutcome {
+                    message: Some(format!("原本に戻しました (書き戻したセクタ {n})")),
+                    reload: true,
+                })
+            }
+            "onboard_mode" => {
+                if !writes_enabled() {
+                    return Err(HubError::Unsupported(WRITES_OFF));
+                }
+                // setMode(1) → getMode で確認。プロファイルの中身は変えない。
+                let mode = self.with_onboard("オンボードモード", |ob, _| {
+                    ob.pp.request(ob.idx, 1, &[1])?;
+                    Ok(ob.pp.request(ob.idx, 2, &[])?[0])
+                })?;
+                if mode != 1 {
+                    return Err(HubError::Protocol(format!(
+                        "オンボードモードに切り替わりませんでした (mode = {mode})"
+                    )));
+                }
+                self.feats.lock().unwrap_or_else(|p| p.into_inner()).onboard = None;
+                self.detect();
+                Ok(ActionOutcome {
+                    message: Some("オンボードモードに切り替えました".into()),
                     reload: true,
                 })
             }
@@ -1819,6 +2083,10 @@ mod tests {
         writing: Option<(u16, Vec<u8>, usize)>,
         /// 応答の前に割り込ませる通知。
         noise: bool,
+        /// 0x8100 getMode の値 (1 = オンボード、2 = ホスト)。
+        mode: u8,
+        /// 書き込みの最後に 1 バイト化けさせる (読み戻し照合の試験用)。
+        corrupt: bool,
     }
 
     const ONBOARD_IDX: u8 = 0x0E;
@@ -1834,6 +2102,8 @@ mod tests {
                 current: rom_sector(0),
                 writing: None,
                 noise: false,
+                mode: 1,
+                corrupt: false,
             }
         }
         fn reply(&mut self, feat: u8, fs: u8, p: &[u8]) {
@@ -1875,6 +2145,10 @@ mod tests {
                     self.reply(feat, fs, &[idx, 0, 0]);
                 }
                 (0, 1) => self.reply(feat, fs, &[4, 2, p[2]]),
+                (ONBOARD_IDX, 2) => {
+                    let m = self.mode;
+                    self.reply(feat, fs, &[m]);
+                }
                 (ONBOARD_IDX, 4) => {
                     let c = self.current.to_be_bytes();
                     self.reply(feat, fs, &c);
@@ -1909,6 +2183,9 @@ mod tests {
                 (ONBOARD_IDX, 8) => {
                     let (s, mut data, len) = self.writing.take().unwrap();
                     data.truncate(len);
+                    if self.corrupt {
+                        data[7] ^= 0x01;
+                    }
                     self.sectors.insert(s, data);
                     self.reply(feat, fs, &[]);
                 }
@@ -2345,6 +2622,170 @@ mod tests {
         let g = p2.button(4);
         assert!(matches!(g, ButtonAction::Unsupported { ty: 0x90, .. }));
         assert_eq!(encode_button(&g, false).unwrap(), [0x90, 0x0B, 0, 0]);
+    }
+
+    /// G502 X LIGHTSPEED 実機と同じ中身 (ディレクトリ + プロファイル 1–5、ROM 2 本) の疑似マウス。
+    fn g502x_mouse() -> (FakeMouse, OnboardDesc) {
+        let d = OnboardDesc::parse(&reply_fixture("onboard_description"));
+        let mut m = FakeMouse::new(DEV_RECEIVER_SLOT1, 255);
+        let dir = sector_fixture(include_str!("../fixtures/logitech/g502x-directory.txt"));
+        let p1 = sector_fixture(include_str!("../fixtures/logitech/g502x-profile1.txt"));
+        let p2 = sector_fixture(include_str!("../fixtures/logitech/g502x-profile2.txt"));
+        m.sectors.insert(0, dir);
+        m.sectors.insert(1, p1.clone());
+        for s in 2..=5u16 {
+            m.sectors.insert(s, p2.clone());
+        }
+        // ROM は CRC 欄が 00 00。
+        for (i, src) in [&p1, &p2].into_iter().enumerate() {
+            let mut rom = src.clone();
+            rom[253] = 0;
+            rom[254] = 0;
+            m.sectors.insert(rom_sector(i as u8), rom);
+        }
+        m.current = 0; // ホストモード中の getCurrentProfile は 00 00
+        m.mode = 2;
+        (m, d)
+    }
+
+    fn count_fn(m: &FakeMouse, func: u8) -> usize {
+        m.sent
+            .iter()
+            .filter(|d| d[2] == ONBOARD_IDX && d[3] >> 4 == func)
+            .count()
+    }
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("devhub-logi-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    /// DPI を 1 段だけ変える: 書くのはプロファイル 1 のセクタ 1 つだけで、変わるのは
+    /// その DPI (1600 → 1650 は下位 1 バイト) と CRC 2 バイトだけ。ホストモードなのでプロファイルも選び直さない。
+    #[test]
+    fn g502x_single_dpi_edit_touches_one_sector() {
+        let (m, d) = g502x_mouse();
+        let before = m.sectors.clone();
+        let mut pp = Hidpp::new(m, DEV_RECEIVER_SLOT1);
+        let mut ob = Onboard {
+            pp: &mut pp,
+            idx: ONBOARD_IDX,
+            sector_size: 255,
+        };
+        let mut l = load_profiles(&mut ob, &d).unwrap();
+        assert!(l.dir_valid && l.in_user);
+        assert_eq!(l.active, 0);
+        l.current.set_stages(&[800, 1200, 1650, 2400, 3200], 2);
+        commit(&mut ob, &d, &l).unwrap();
+
+        let m = &pp.link;
+        assert_eq!(count_fn(m, 6), 1, "memoryAddrWrite は 1 回だけ");
+        assert_eq!(count_fn(m, 8), 1);
+        assert_eq!(
+            count_fn(m, 3),
+            0,
+            "ホストモードでは setCurrentProfile を送らない"
+        );
+        assert_eq!(count_fn(m, 1), 0, "setMode は送らない");
+        for (s, old) in &before {
+            if *s == 1 {
+                let new = &m.sectors[s];
+                let diff: Vec<usize> = (0..255).filter(|&i| new[i] != old[i]).collect();
+                assert_eq!(
+                    diff,
+                    vec![7, 253, 254],
+                    "DPI 3 段目 (下位バイト) と CRC だけ変わる"
+                );
+                assert!(sector_crc_ok(new));
+                assert_eq!(Profile::new(new.clone()).stages()[2], (2, 1650));
+            } else {
+                assert_eq!(&m.sectors[s], old, "sector {s:#06x} は変わらない");
+            }
+        }
+    }
+
+    #[test]
+    fn write_verified_refuses_bad_data_and_detects_corruption() {
+        let (m, _) = g502x_mouse();
+        let good = m.sectors[&1].clone();
+        let mut pp = Hidpp::new(m, DEV_RECEIVER_SLOT1);
+        let mut ob = Onboard {
+            pp: &mut pp,
+            idx: ONBOARD_IDX,
+            sector_size: 255,
+        };
+        // CRC 不正・長さ違い・ROM 宛ては 1 フレームも送らない。
+        let mut bad = good.clone();
+        bad[3] ^= 1;
+        assert!(ob.write_verified(1, &bad).is_err());
+        assert!(ob.write_verified(1, &good[..200]).is_err());
+        assert!(ob.write_verified(rom_sector(0), &good).is_err());
+        assert!(ob.pp.link.sent.is_empty());
+        // 同じ中身なら書かない。
+        ob.write_verified(1, &good).unwrap();
+        assert_eq!(count_fn(&ob.pp.link, 6), 0);
+        // 書き込みが化けたら読み戻しで検出する。
+        let mut p = Profile::new(good);
+        p.set_report_rate_hz(500);
+        p.seal();
+        ob.pp.link.corrupt = true;
+        assert!(ob.write_verified(1, &p.raw).is_err());
+        ob.pp.link.corrupt = false;
+        ob.write_verified(1, &p.raw).unwrap();
+        assert_eq!(ob.pp.link.sectors[&1], p.raw);
+    }
+
+    /// 原本バックアップは上書きされず、書き換えた後に原本へ戻せる。
+    #[test]
+    fn backup_is_never_overwritten_and_restores() {
+        let (m, d) = g502x_mouse();
+        let original = m.sectors.clone();
+        let dir = temp_dir("backup");
+        let mut pp = Hidpp::new(m, DEV_RECEIVER_SLOT1);
+        let mut ob = Onboard {
+            pp: &mut pp,
+            idx: ONBOARD_IDX,
+            sector_size: 255,
+        };
+        assert!(!backup_complete(&d, &dir));
+        // 16 セクタ + ROM 2 本。
+        assert_eq!(backup_original(&mut ob, &d, &dir).unwrap(), (18, 0));
+        assert!(backup_complete(&d, &dir));
+        assert_eq!(
+            std::fs::read(sector_file(&dir, 1)).unwrap(),
+            original[&1],
+            "原本はデバイスの中身そのまま"
+        );
+        assert_eq!(
+            std::fs::read(sector_file(&dir, 0x0101)).unwrap(),
+            original[&0x0101]
+        );
+        assert_eq!(count_fn(&ob.pp.link, 6), 0, "バックアップは読み取りだけ");
+
+        // プロファイル 1 とディレクトリを書き換える。
+        let mut l = load_profiles(&mut ob, &d).unwrap();
+        l.current.set_report_rate_hz(250);
+        l.dir[2].enabled = true;
+        let mut l2 = l.clone();
+        l2.dir_valid = false; // ディレクトリも書かせる
+        commit(&mut ob, &d, &l2).unwrap();
+        assert_ne!(ob.pp.link.sectors[&1], original[&1]);
+        assert_ne!(ob.pp.link.sectors[&0], original[&0]);
+
+        // もう一度バックアップしても原本は変わらない。
+        assert_eq!(backup_original(&mut ob, &d, &dir).unwrap(), (0, 18));
+        assert_eq!(std::fs::read(sector_file(&dir, 1)).unwrap(), original[&1]);
+
+        // 原本へ戻す: 変えた 2 セクタだけ書き戻り、全セクタが元と一致する。
+        assert_eq!(restore_original(&mut ob, &d, &dir).unwrap(), 2);
+        for (s, old) in &original {
+            assert_eq!(&ob.pp.link.sectors[s], old, "sector {s:#06x}");
+        }
+        // そろっていない原本からは戻さない。
+        std::fs::remove_file(sector_file(&dir, 3)).unwrap();
+        assert!(restore_original(&mut ob, &d, &dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

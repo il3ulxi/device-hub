@@ -142,6 +142,18 @@ fn main() {
             }
             Err(e) => println!("== read 失敗: {e:?}"),
         }
+        // --backup: 全セクタの原本を保存する (デバイスへは読み取りだけ・既存は上書きしない)。
+        if std::env::args().any(|a| a == "--backup") {
+            match d.ensure_backup() {
+                Ok((dir, saved, kept)) => {
+                    println!(
+                        "== backup: 新規 {saved}・保存済み {kept} → {}",
+                        dir.display()
+                    )
+                }
+                Err(e) => println!("== backup 失敗: {e:?}"),
+            }
+        }
         // 書き込みが無効であること: 送信前に拒否される。
         let r = d.apply(&Change::Setting {
             id: "polling".into(),
