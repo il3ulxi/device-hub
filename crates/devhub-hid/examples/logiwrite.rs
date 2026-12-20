@@ -1,10 +1,10 @@
-//! Logicool ドライバの書き込み確認 — DPI ステージ 1 つだけを書き換えて読み戻す。
-//! `cargo run -p devhub-hid --example logiwrite -- --stage 2 --dpi 1650`
+//! Logicool ドライバの書き込み確認 — 指定した操作を 1 つずつ書いて、毎回読み戻す。
+//! `cargo run -p devhub-hid --example logiwrite -- --stages 800,1200,1650,2400,3200@2`
 //!
 //! G502 X LIGHTSPEED (有線 046d:c098 / 受信機 046d:c547 の先) だけを対象にする。
 //! 書く前に原本バックアップがそろっていることを確かめる (無ければ取る)。
-//! 送るのは 0x8100 の fn6/fn7/fn8 (選択中プロファイルのセクタ 1 つ) と読み戻しだけで、
-//! モードの切替 (setMode) とプロファイルの選び直しは送らない。
+//! 送るのは 0x8100 の fn6/fn7/fn8 (選択中プロファイルのセクタ 1 つ) と読み戻し、
+//! `--profile` を指定したときの fn3 (setCurrentProfile) だけ。setMode は送らない。
 
 use devhub_core::backend::DeviceDriver;
 use devhub_core::model::*;
@@ -13,20 +13,19 @@ use devhub_hid::transport;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-fn arg(name: &str) -> Option<u32> {
-    let a: Vec<String> = std::env::args().collect();
-    a.iter()
-        .position(|x| x == name)
-        .and_then(|i| a.get(i + 1))
-        .and_then(|v| v.parse().ok())
+fn verdict(ok: bool) -> &'static str {
+    if ok {
+        "一致"
+    } else {
+        "不一致"
+    }
 }
 
 fn main() {
-    let (Some(stage), Some(dpi)) = (arg("--stage"), arg("--dpi")) else {
-        println!("使い方: logiwrite --stage <0 始まりの段> --dpi <値>");
+    if std::env::args().len() < 3 {
+        println!("使い方: logiwrite [--profile n] [--stages a,b,c@n] [--key slot:mods:usage]...");
         return;
-    };
-    let stage = stage as usize;
+    }
     logitech::set_writes_enabled(true);
     let api = transport::open().expect("hidapi");
     let mut seen = vec![];
@@ -78,35 +77,89 @@ fn main() {
         let (_, saved, kept) = d.ensure_backup().expect("原本バックアップ");
         println!("== backup: 新規 {saved}・保存済み {kept}");
 
-        let s = d.read().expect("read");
-        let ms = s.mouse.expect("mouse state");
-        let before: Vec<u32> = ms.stages.iter().map(|x| x.x).collect();
-        println!("== before: {before:?} active={}", ms.active_stage);
-        assert!(stage < before.len(), "段の番号が範囲外");
-        let mut stages = ms.stages.clone();
-        stages[stage].x = dpi;
-        if stages[stage].y.is_some() {
-            stages[stage].y = Some(dpi);
-        }
-        let r = d.apply(&Change::DpiStages {
-            stages,
-            active: ms.active_stage,
-        });
-        println!("== apply: {r:?}");
-        let s2 = d.read().expect("read back");
-        let ms2 = s2.mouse.expect("mouse state");
-        let after: Vec<u32> = ms2.stages.iter().map(|x| x.x).collect();
-        println!("== after:  {after:?} active={}", ms2.active_stage);
-        let mut want = before.clone();
-        want[stage] = dpi;
-        println!(
-            "== 結果: {}",
-            if r.is_ok() && after == want && ms2.active_stage == ms.active_stage {
-                "一致 (指定した段だけが変わった)"
-            } else {
-                "不一致"
+        // 引数の順に 1 操作ずつ実行し、毎回読み戻す。
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let mut k = 0;
+        let mut all_ok = true;
+        while k < args.len() {
+            let val = args.get(k + 1).cloned().unwrap_or_default();
+            let s = d.read().expect("read");
+            let ms = s.mouse.clone().expect("mouse state");
+            match args[k].as_str() {
+                // --profile <0 始まり>: 0x8100 fn3 setCurrentProfile
+                "--profile" => {
+                    let n: u8 = val.parse().expect("profile");
+                    let r = d.apply(&Change::Profile(n));
+                    let now = d.read().expect("read back").profile.active;
+                    let ok = r.is_ok() && now == n;
+                    println!(
+                        "== profile {} -> {n}: {r:?} 読み戻し={now} {}",
+                        s.profile.active,
+                        verdict(ok)
+                    );
+                    all_ok &= ok;
+                }
+                // --stages a,b,c@<既定の段>
+                "--stages" => {
+                    let (list, act) = val.split_once('@').expect("a,b,c@n");
+                    let want: Vec<u32> = list.split(',').map(|x| x.parse().expect("dpi")).collect();
+                    let active: usize = act.parse().expect("active");
+                    let stages: Vec<_> = want
+                        .iter()
+                        .map(|&x| {
+                            let mut st = ms.stages[0];
+                            st.x = x;
+                            if st.y.is_some() {
+                                st.y = Some(x);
+                            }
+                            st
+                        })
+                        .collect();
+                    let before: Vec<u32> = ms.stages.iter().map(|x| x.x).collect();
+                    let r = d.apply(&Change::DpiStages { stages, active });
+                    let m2 = d.read().expect("read back").mouse.expect("mouse");
+                    let after: Vec<u32> = m2.stages.iter().map(|x| x.x).collect();
+                    let ok = r.is_ok() && after == want && m2.active_stage == active;
+                    println!(
+                        "== stages {before:?} -> {after:?} 既定={}: {r:?} {}",
+                        m2.active_stage,
+                        verdict(ok)
+                    );
+                    all_ok &= ok;
+                }
+                // --key <ボタン番号>:<修飾 hex>:<HID usage hex>
+                "--key" => {
+                    let p: Vec<&str> = val.split(':').collect();
+                    let slot: usize = p[0].parse().expect("slot");
+                    let action = ButtonAction::Key(KeyStroke {
+                        mods: u8::from_str_radix(p[1], 16).expect("mods"),
+                        usage: u16::from_str_radix(p[2], 16).expect("usage"),
+                    });
+                    let r = d.apply(&Change::Button {
+                        slot,
+                        action: action.clone(),
+                    });
+                    let m2 = d.read().expect("read back").mouse.expect("mouse");
+                    let same_others =
+                        (0..ms.buttons.len()).all(|i| i == slot || ms.buttons[i] == m2.buttons[i]);
+                    let ok = r.is_ok() && m2.buttons[slot] == action && same_others;
+                    println!(
+                        "== button {slot}: {:?} -> {:?}: {r:?} {}",
+                        ms.buttons[slot],
+                        m2.buttons[slot],
+                        verdict(ok)
+                    );
+                    all_ok &= ok;
+                }
+                other => panic!("不明な引数: {other}"),
             }
-        );
+            if !all_ok {
+                println!("== 不一致が出たので、残りの操作は実行しません");
+                return;
+            }
+            k += 2;
+        }
+        println!("== すべて一致");
         return;
     }
     println!("G502 X LIGHTSPEED が見つかりません");
