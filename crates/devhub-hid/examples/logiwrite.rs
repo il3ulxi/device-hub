@@ -26,6 +26,13 @@ fn main() {
         println!("使い方: logiwrite [--profile n] [--stages a,b,c@n] [--key slot:mods:usage]...");
         return;
     }
+    // --device <名前の一部>: 対象 (既定は G502 X)。それ以外のデバイスには何も書かない。
+    let all: Vec<String> = std::env::args().collect();
+    let target = all
+        .iter()
+        .position(|a| a == "--device")
+        .and_then(|i| all.get(i + 1).cloned())
+        .unwrap_or_else(|| "G502 X".into());
     logitech::set_writes_enabled(true);
     let api = transport::open().expect("hidapi");
     let mut seen = vec![];
@@ -69,13 +76,15 @@ fn main() {
             continue;
         };
         let i = d.info();
-        if !i.supported || !i.name.contains("G502 X") {
+        if !i.supported || !i.name.contains(target.as_str()) {
             println!("# 046d:{:04x} {:?} — 対象外", t.product_id(), i.name);
             continue;
         }
         println!("# 046d:{:04x} {:?}", t.product_id(), i.name);
-        let (_, saved, kept) = d.ensure_backup().expect("原本バックアップ");
-        println!("== backup: 新規 {saved}・保存済み {kept}");
+        if d.caps().mouse.is_some() {
+            let (_, saved, kept) = d.ensure_backup().expect("原本バックアップ");
+            println!("== backup: 新規 {saved}・保存済み {kept}");
+        }
 
         // 引数の順に 1 操作ずつ実行し、毎回読み戻す。
         let args: Vec<String> = std::env::args().skip(1).collect();
@@ -84,6 +93,32 @@ fn main() {
         while k < args.len() {
             let val = args.get(k + 1).cloned().unwrap_or_default();
             let s = d.read().expect("read");
+            if args[k] == "--device" {
+                k += 2;
+                continue;
+            }
+            // --brightness <値>: 0x8040 fn2 → fn1 で読み戻し (キーボード)
+            if args[k] == "--brightness" {
+                let v: f32 = val.parse().expect("brightness");
+                let r = d.apply(&Change::Setting {
+                    id: "brightness".into(),
+                    value: SettingValue::Num(v),
+                });
+                let now = d
+                    .read()
+                    .expect("read back")
+                    .settings
+                    .get("brightness")
+                    .cloned();
+                let ok = r.is_ok() && now == Some(SettingValue::Num(v));
+                println!(
+                    "== brightness {:?} -> {now:?}: {r:?} {}",
+                    s.settings.get("brightness"),
+                    verdict(ok)
+                );
+                k += 2;
+                continue;
+            }
             let ms = s.mouse.clone().expect("mouse state");
             match args[k].as_str() {
                 // --profile <0 始まり>: 0x8100 fn3 setCurrentProfile

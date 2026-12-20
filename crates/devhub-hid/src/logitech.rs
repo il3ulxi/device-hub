@@ -56,6 +56,9 @@ fn writes_enabled() -> bool {
 /// 書き込みを実機で確認した機種の名前 (0x0005)。この機種だけ既定で書ける。
 const VERIFIED_NAME: &str = "G502 X LIGHTSPEED";
 
+/// 明るさの書き込みを実機で確認したキーボードの名前。
+const VERIFIED_BRIGHTNESS_NAME: &str = "G515 LS TKL";
+
 const WRITES_OFF: &str = "書き込み (この機種では実機確認が済むまで無効)";
 /// 有線直結の device index。
 pub const DEV_WIRED: u8 = 0xFF;
@@ -75,6 +78,8 @@ pub mod feat {
     pub const REPORT_RATE: u16 = 0x8060;
     pub const ONBOARD_PROFILES: u16 = 0x8100;
     pub const RGB_EFFECTS: u16 = 0x8071;
+    /// キーボードの照明の明るさ (fn0 getInfo / fn1 getBrightness / fn2 setBrightness)。
+    pub const BRIGHTNESS: u16 = 0x8040;
 }
 
 // ====================================================================== リンク
@@ -1040,6 +1045,10 @@ struct Feats {
     unit: Option<String>,
     /// 書き込みを実機で確認した機種か (docs/LOGITECH_G502X.md)。
     verified: bool,
+    /// 0x8040 BrightnessControl の (最小, 最大)。キーボードの照明の明るさ。
+    brightness: Option<(u16, u16)>,
+    /// 明るさの書き込みを実機で確認した機種か (docs/LOGITECH_G515.md)。
+    brightness_verified: bool,
 }
 
 pub struct LogiDriver {
@@ -1307,6 +1316,19 @@ impl LogiDriver {
         // LED の有無は feature の有無だけで決める (制御権の変更は開いた時点ではしない)。
         f.led = matches!(pp.feature(feat::RGB_EFFECTS), Ok(Some(_)));
 
+        // 明るさ (0x8040 getInfo: 最大 2B、段数、caps、最小 2B)。オンボードプロファイルの無い機種だけ。
+        f.brightness = None;
+        if f.onboard.is_none() {
+            if let Ok(r) = pp.call(feat::BRIGHTNESS, 0, &[]) {
+                let (max, min) = (
+                    u16::from_be_bytes([r[0], r[1]]),
+                    u16::from_be_bytes([r[4], r[5]]),
+                );
+                if max > min {
+                    f.brightness = Some((min, max));
+                }
+            }
+        }
         // 個体識別子 (0x0003 getDeviceInfo の [1..5])。
         f.unit = pp
             .call(feat::FW_VERSION, 0, &[])
@@ -1320,6 +1342,7 @@ impl LogiDriver {
         let fw = read_fw(&mut pp);
         drop(pp);
 
+        f.brightness_verified = name.as_deref() == Some(VERIFIED_BRIGHTNESS_NAME);
         // 書き込みを実機確認したのは G502 X LIGHTSPEED (5 プロファイル・255 B セクタ) だけ。
         f.verified = name.as_deref() == Some(VERIFIED_NAME)
             && f.onboard
@@ -1337,7 +1360,7 @@ impl LogiDriver {
         if is_keyboard && f.onboard.is_none() {
             i.kind = DeviceKind::Keyboard;
         }
-        i.supported = f.onboard.is_some_and(|d| d.layout_known());
+        i.supported = f.onboard.is_some_and(|d| d.layout_known()) || f.brightness.is_some();
         i.asleep = false;
         self.detected
             .lock()
@@ -1421,6 +1444,21 @@ impl LogiDriver {
         self.with_onboard("プロファイル書き込み", move |ob, desc| {
             commit(ob, desc, &l)
         })
+    }
+
+    fn brightness_range(&self) -> Option<(u16, u16)> {
+        self.feats
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .brightness
+    }
+
+    fn read_brightness(&self) -> HubResult<u16> {
+        brightness_get(&mut self.pp()).map_err(|e| self.fail("明るさの読み取り", e))
+    }
+
+    fn write_brightness(&self, v: u16) -> HubResult<()> {
+        brightness_set_verified(&mut self.pp(), v).map_err(|e| self.fail("明るさの書き込み", e))
     }
 
     /// 書き込んでよいか: 実機確認済みの機種か、検証用に明示的に有効化されたとき。
@@ -1676,6 +1714,29 @@ pub fn restore_original<L: Link>(
     Ok(written)
 }
 
+/// 0x8040 fn1 getBrightness (2B big-endian)。
+pub fn brightness_get<L: Link>(pp: &mut Hidpp<L>) -> Result<u16, PpError> {
+    let r = pp.call(feat::BRIGHTNESS, 1, &[])?;
+    Ok(u16::from_be_bytes([r[0], r[1]]))
+}
+
+/// 0x8040 fn2 setBrightness (2B big-endian) → fn1 で読み戻して照合する。
+/// いまの値と同じなら送らない。本体が別の値に丸めたときはエラーにして、その値を伝える
+/// (再試行はしない)。
+pub fn brightness_set_verified<L: Link>(pp: &mut Hidpp<L>, v: u16) -> Result<(), PpError> {
+    if brightness_get(pp)? == v {
+        return Ok(());
+    }
+    pp.call(feat::BRIGHTNESS, 2, &v.to_be_bytes())?;
+    let back = brightness_get(pp)?;
+    if back != v {
+        return Err(PpError::Io(format!(
+            "明るさ {v} を書きましたが、読み戻しは {back} でした"
+        )));
+    }
+    Ok(())
+}
+
 fn read_name<L: Link>(pp: &mut Hidpp<L>) -> Option<String> {
     let idx = pp.feature(feat::DEVICE_NAME).ok()??;
     let len = pp.request(idx, 0, &[]).ok()?[0] as usize;
@@ -1705,6 +1766,27 @@ fn read_fw<L: Link>(pp: &mut Hidpp<L>) -> Option<String> {
 fn build_caps(f: &Feats) -> Capabilities {
     let mut c = Capabilities::empty();
     let Some(desc) = f.onboard.filter(|d| d.layout_known()) else {
+        // オンボードプロファイルの無い機種 (キーボード): 明るさだけ。
+        if let Some((min, max)) = f.brightness {
+            let mut s = SettingSpec::slider(
+                "brightness",
+                section::LIGHTING,
+                "照明の明るさ",
+                min as f32,
+                max as f32,
+                1.0,
+                "",
+            );
+            if !(writes_enabled() || f.brightness_verified) {
+                s = s.help("この機種では表示のみです (書き込みは実機確認が済むまで無効)");
+            }
+            c.settings.push(s);
+            c.actions.push(
+                ActionSpec::new("redetect", section::SYSTEM, "デバイスを再検出")
+                    .help("受信機の先のデバイスを入れ替えたときなど"),
+            );
+        }
+        c.battery = f.battery.is_some();
         return c;
     };
     let (dmin, dmax, dstep) = f.dpi.unwrap_or((100, 25600, 50));
@@ -1843,6 +1925,22 @@ impl DeviceDriver for LogiDriver {
     }
 
     fn read(&self) -> HubResult<DeviceState> {
+        if self.brightness_range().is_some() {
+            let v = self.read_brightness()?;
+            let mut settings = BTreeMap::new();
+            settings.insert("brightness".into(), SettingValue::Num(v as f32));
+            return Ok(DeviceState {
+                profile: ProfileState {
+                    active: 0,
+                    names: vec![],
+                },
+                settings,
+                mouse: None,
+                keyboard: None,
+                lighting: BTreeMap::new(),
+                peq: None,
+            });
+        }
         let l = self.load()?;
         let p = &l.current;
         // いま使っている DPI 枠 (本体の DPI ボタンで変わる)。保存値 (起動時の枠) とは別なので、
@@ -1905,6 +2003,29 @@ impl DeviceDriver for LogiDriver {
     }
 
     fn apply(&self, change: &Change) -> HubResult<()> {
+        if let Some((min, max)) = self.brightness_range() {
+            return match change {
+                Change::Setting { id, value } if id == "brightness" => {
+                    let ok = writes_enabled()
+                        || self
+                            .feats
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .brightness_verified;
+                    if !ok {
+                        return Err(HubError::Unsupported(WRITES_OFF));
+                    }
+                    let v = value.as_choice();
+                    if v < min as i64 || v > max as i64 {
+                        return Err(HubError::Invalid(format!("明るさ {v}")));
+                    }
+                    self.write_brightness(v as u16)
+                }
+                _ => Err(HubError::Unsupported(
+                    "この機種で設定できるのは明るさだけです",
+                )),
+            };
+        }
         if !self.can_write() {
             return Err(HubError::Unsupported(WRITES_OFF));
         }
@@ -2110,7 +2231,13 @@ mod tests {
         mode: u8,
         /// 書き込みの最後に 1 バイト化けさせる (読み戻し照合の試験用)。
         corrupt: bool,
+        /// 0x8040 を持つキーボードとして振る舞うときの現在の明るさ。
+        brightness: Option<u16>,
+        /// 明るさをこの刻みに丸める (本体が値を丸める機種の試験用)。
+        brightness_snap: u16,
     }
+
+    const BRIGHT_IDX: u8 = 0x0D;
 
     const ONBOARD_IDX: u8 = 0x0E;
 
@@ -2127,6 +2254,8 @@ mod tests {
                 noise: false,
                 mode: 1,
                 corrupt: false,
+                brightness: None,
+                brightness_snap: 1,
             }
         }
         fn reply(&mut self, feat: u8, fs: u8, p: &[u8]) {
@@ -2160,7 +2289,9 @@ mod tests {
             match (feat, func) {
                 (0, 0) => {
                     let id = u16::from_be_bytes([p[0], p[1]]);
-                    let idx = if id == feat::ONBOARD_PROFILES {
+                    let idx = if id == feat::BRIGHTNESS && self.brightness.is_some() {
+                        BRIGHT_IDX
+                    } else if id == feat::ONBOARD_PROFILES && self.brightness.is_none() {
                         ONBOARD_IDX
                     } else {
                         0
@@ -2168,6 +2299,17 @@ mod tests {
                     self.reply(feat, fs, &[idx, 0, 0]);
                 }
                 (0, 1) => self.reply(feat, fs, &[4, 2, p[2]]),
+                // G515 LS TKL 実機の getInfo 応答 (最大 100・段数 5・caps 3・最小 0)。
+                (BRIGHT_IDX, 0) => self.reply(feat, fs, &[0x00, 0x64, 0x05, 0x03, 0x00, 0x00]),
+                (BRIGHT_IDX, 1) => {
+                    let v = self.brightness.unwrap_or(0).to_be_bytes();
+                    self.reply(feat, fs, &v);
+                }
+                (BRIGHT_IDX, 2) => {
+                    let v = u16::from_be_bytes([p[0], p[1]]);
+                    self.brightness = Some(v / self.brightness_snap * self.brightness_snap);
+                    self.reply(feat, fs, &[]);
+                }
                 (ONBOARD_IDX, 2) => {
                     let m = self.mode;
                     self.reply(feat, fs, &[m]);
@@ -2809,6 +2951,32 @@ mod tests {
         std::fs::remove_file(sector_file(&dir, 3)).unwrap();
         assert!(restore_original(&mut ob, &d, &dir).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// キーボードの明るさ: 書いて読み戻す。同じ値は送らず、本体が丸めたらエラーにする。
+    #[test]
+    fn brightness_write_is_verified() {
+        let mut m = FakeMouse::new(DEV_RECEIVER_SLOT1, 255);
+        m.brightness = Some(100);
+        let mut pp = Hidpp::new(m, DEV_RECEIVER_SLOT1);
+        let sets = |m: &FakeMouse| {
+            m.sent
+                .iter()
+                .filter(|d| d[2] == BRIGHT_IDX && d[3] >> 4 == 2)
+                .count()
+        };
+        assert_eq!(brightness_get(&mut pp).unwrap(), 100);
+        brightness_set_verified(&mut pp, 100).unwrap();
+        assert_eq!(sets(&pp.link), 0, "同じ値は送らない");
+        brightness_set_verified(&mut pp, 50).unwrap();
+        assert_eq!(sets(&pp.link), 1);
+        assert_eq!(pp.link.brightness, Some(50));
+        // 送る 2 バイトは big-endian。
+        let frame = pp.link.sent.iter().rfind(|d| d[3] >> 4 == 2).unwrap();
+        assert_eq!(&frame[4..6], &[0x00, 0x32]);
+        // 本体が 25 刻みに丸める場合: 60 を書くと 50 が読み戻るのでエラー。
+        pp.link.brightness_snap = 25;
+        assert!(brightness_set_verified(&mut pp, 60).is_err());
     }
 
     #[test]
