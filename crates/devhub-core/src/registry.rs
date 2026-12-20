@@ -267,8 +267,8 @@ pub const KNOWN: &[KnownDevice] = &[
     },
     // ---------------------------------------------------------------- マウス (Logicool G / HID++ 2.0)
     // 設定 IF = vendor collection FF00:0002 (HID++ long report 0x11)。docs/LOGITECH_G502X.md。
-    // G502 X LIGHTSPEED 有線 (USB ケーブル接続時、device index 0xFF)。読み取りは実機確認済み、
-    // 書き込みは未実装なので verified は false のまま。
+    // G502 X LIGHTSPEED 有線 (USB ケーブル接続時、device index 0xFF)。読み取りは実機確認済み。
+    // 書き込みは受信機経由でしか確認していないので verified は false のまま。
     KnownDevice {
         vid: 0x046D,
         pid: 0xC098,
