@@ -70,6 +70,20 @@ const ALLOWED: &[(u16, u8, &str, &str)] = &[
         "sector (2B) + offset (2B)",
     ),
     (0x8100, 0xB, "OnboardProfiles.getCurrentDpiIndex", "なし"),
+    // ---- キーボード (G515 LS TKL)。Solaar が読み取りとして使っている function だけ。
+    (0x0007, 0x0, "DeviceFriendlyName.getNameLength", "なし"),
+    (0x0007, 0x1, "DeviceFriendlyName.getName", "開始位置 (1B)"),
+    (0x4540, 0x0, "KeyboardLayout2.getLayout", "なし"),
+    (0x8040, 0x0, "BrightnessControl.getInfo", "なし"),
+    (0x8040, 0x1, "BrightnessControl.getBrightness", "なし"),
+    (0x8040, 0x3, "BrightnessControl.getIllumination", "なし"),
+    (
+        0x8071,
+        0x0,
+        "RgbEffects.getInfo",
+        "zone (1B) + effect (1B) + 00",
+    ),
+    (0x8081, 0x0, "PerKeyLighting.getInfo", "type 00 + page (1B)"),
 ];
 
 /// 一覧に名前を出すだけの feature (関数は呼ばない)。
@@ -103,6 +117,15 @@ const NAMES: &[(u16, &str)] = &[
     (0x8090, "ModeStatus"),
     (0x8100, "OnboardProfiles"),
     (0x8110, "MouseButtonSpy"),
+    (0x0011, "PropertyAccess"),
+    (0x1B05, "FullKeyCustomization"),
+    (0x1B10, "ControlList"),
+    (0x4523, "KeyboardDisableControls"),
+    (0x4540, "KeyboardLayout2"),
+    (0x8040, "BrightnessControl"),
+    (0x8051, "LogiModifiers"),
+    (0x8081, "PerKeyLightingV2"),
+    (0x8101, "ProfileManagement"),
 ];
 
 fn fname(id: u16) -> &'static str {
@@ -431,6 +454,58 @@ fn dump_device(p: &mut Probe) {
     show("0x8060 rate", &p.call(0x8060, 0x1, &[]));
     show("0x8061 rate list", &p.call(0x8061, 0x1, &[]));
     show("0x8061 rate", &p.call(0x8061, 0x2, &[]));
+
+    // ---- キーボードの照明など (feature が無い機種は NoFeature になるだけ)
+    println!("\n### keyboard");
+    if let Ok(r) = p.call(0x0007, 0x0, &[]) {
+        println!("  0x0007 name length: {}", hex(&r));
+        let len = r[0] as usize;
+        let mut name = vec![];
+        while name.len() < len {
+            match p.call(0x0007, 0x1, &[name.len() as u8]) {
+                Ok(f) => {
+                    let n = (len - name.len()).min(15);
+                    name.extend_from_slice(&f[1..1 + n]);
+                }
+                Err(_) => break,
+            }
+        }
+        println!(
+            "  0x0007 friendly name: {:?}",
+            String::from_utf8_lossy(&name)
+        );
+    }
+    show("0x4540 layout", &p.call(0x4540, 0x0, &[]));
+    let bri = p.call(0x8040, 0x0, &[]);
+    show("0x8040 info", &bri);
+    if let Ok(r) = bri {
+        show("0x8040 brightness", &p.call(0x8040, 0x1, &[]));
+        if r[3] & 0x04 != 0 {
+            show("0x8040 illumination", &p.call(0x8040, 0x3, &[]));
+        }
+    }
+    let rgb = p.call(0x8071, 0x0, &[0xFF, 0xFF, 0x00]);
+    show("0x8071 info", &rgb);
+    if let Ok(r) = rgb {
+        for z in 0..r[2].min(8) {
+            let zi = p.call(0x8071, 0x0, &[z, 0xFF, 0x00]);
+            show(&format!("0x8071 zone {z}"), &zi);
+            if let Ok(zi) = zi {
+                for e in 0..zi[3].min(16) {
+                    show(
+                        &format!("0x8071 zone {z} effect {e}"),
+                        &p.call(0x8071, 0x0, &[z, e, 0x00]),
+                    );
+                }
+            }
+        }
+    }
+    for page in 0..3u8 {
+        show(
+            &format!("0x8081 keys page {page}"),
+            &p.call(0x8081, 0x0, &[0x00, page]),
+        );
+    }
 
     // ---- オンボードプロファイル
     println!("\n### 0x8100 onboard profiles");

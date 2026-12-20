@@ -1315,6 +1315,8 @@ impl LogiDriver {
 
         // 名前 (0x0005) と FW (0x0003)。
         let name = read_name(&mut pp);
+        // 種類 (0x0005 getDeviceType): 0 = キーボード。C547 受信機の先はマウスとは限らない。
+        let is_keyboard = pp.call(feat::DEVICE_NAME, 2, &[]).is_ok_and(|r| r[0] == 0);
         let fw = read_fw(&mut pp);
         drop(pp);
 
@@ -1331,6 +1333,9 @@ impl LogiDriver {
         }
         if fw.is_some() {
             i.firmware = fw;
+        }
+        if is_keyboard && f.onboard.is_none() {
+            i.kind = DeviceKind::Keyboard;
         }
         i.supported = f.onboard.is_some_and(|d| d.layout_known());
         i.asleep = false;
