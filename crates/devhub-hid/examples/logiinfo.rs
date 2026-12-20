@@ -18,7 +18,7 @@ fn main() {
         .device_list()
         .filter(|d| {
             d.vendor_id() == 0x046D
-                && matches!(d.product_id(), 0xC098 | 0xC547)
+                && matches!(d.product_id(), 0xC098 | 0xC547 | 0xC355)
                 && d.usage_page() == 0xFF00
                 && d.usage() == 0x0002
         })
@@ -35,7 +35,7 @@ fn main() {
         return;
     }
     for (n, t) in targets.iter().enumerate() {
-        let wired = t.product_id() == 0xC098;
+        let wired = t.product_id() != 0xC547;
         println!(
             "\n# 046d:{:04x} ({})",
             t.product_id(),

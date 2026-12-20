@@ -38,7 +38,7 @@ fn main() {
     let mut seen = vec![];
     for t in api.device_list().filter(|d| {
         d.vendor_id() == 0x046D
-            && matches!(d.product_id(), 0xC098 | 0xC547)
+            && matches!(d.product_id(), 0xC098 | 0xC547 | 0xC355)
             && d.usage_page() == 0xFF00
             && d.usage() == 0x0002
     }) {
@@ -46,7 +46,7 @@ fn main() {
             continue;
         }
         seen.push(t.path().to_owned());
-        let wired = t.product_id() == 0xC098;
+        let wired = t.product_id() != 0xC547;
         let Ok(dev) = t.open_device(&api) else {
             continue;
         };

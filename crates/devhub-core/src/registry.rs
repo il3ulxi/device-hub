@@ -298,6 +298,20 @@ pub const KNOWN: &[KnownDevice] = &[
         driver: DriverKind::Logitech,
         verified: false,
     },
+    // G515 LS TKL 有線 (USB ケーブル接続時、device index 0xFF)。設定できるのは明るさだけ。
+    KnownDevice {
+        vid: 0x046D,
+        pid: 0xC355,
+        usage_page: Some(0xFF00),
+        usage: Some(0x0002),
+        kind: DeviceKind::Keyboard,
+        vendor: "Logicool",
+        model: "g515-ls-tkl",
+        name: "G515 LS TKL",
+        transport: Transport::Wired,
+        driver: DriverKind::Logitech,
+        verified: false,
+    },
 ];
 
 /// 列挙結果 (VID/PID/usage) に合う既知デバイス。`0xFFFF` のプレースホルダは一致しない。
