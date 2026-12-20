@@ -685,12 +685,7 @@ impl Profile {
 
     /// プロファイル名 (UTF-16LE、0 / 0xFFFF 終端)。
     pub fn name(&self) -> String {
-        let units: Vec<u16> = self.raw[prof::NAME..prof::NAME + 48]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .take_while(|&u| u != 0 && u != 0xFFFF)
-            .collect();
-        String::from_utf16_lossy(&units)
+        decode_name(&self.raw[prof::NAME..prof::NAME + 48])
     }
     pub fn set_name(&mut self, name: &str) {
         let mut units: Vec<u16> = name.encode_utf16().take(23).collect();
@@ -762,6 +757,16 @@ fn media_from_usage(u: u16) -> Option<MediaFn> {
 }
 
 /// 4B 割当 → ButtonAction。
+/// プロファイル名の欄 (UTF-16LE 24 文字、0 / 0xFFFF 終端) を文字列にする。
+pub fn decode_name(b: &[u8]) -> String {
+    let units: Vec<u16> = b
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .take_while(|&u| u != 0 && u != 0xFFFF)
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
 pub fn decode_button(b: [u8; 4], bits_le: bool, shift_dpi: Option<u32>) -> ButtonAction {
     let raw = || ButtonAction::Unsupported {
         ty: b[0],
@@ -967,6 +972,18 @@ impl<L: Link> Onboard<'_, L> {
             off = at + 16;
         }
         Ok(out)
+    }
+
+    /// セクタの名前の欄 (オフセット 160 から 48B) だけを読む (fn5 を 3 回)。
+    pub fn read_name(&mut self, sector: u16) -> Result<String, PpError> {
+        let mut b = [0u8; 48];
+        for k in 0..3 {
+            let s = sector.to_be_bytes();
+            let o = ((prof::NAME + 16 * k) as u16).to_be_bytes();
+            let r = self.pp.request(self.idx, 5, &[s[0], s[1], o[0], o[1]])?;
+            b[16 * k..16 * k + 16].copy_from_slice(&r);
+        }
+        Ok(decode_name(&b))
     }
 
     /// セクタ全体を書く (addrWrite → 16B × k → writeEnd)。
@@ -1446,6 +1463,31 @@ impl LogiDriver {
         })
     }
 
+    /// 実験用: ボタン欄の後ろの 2 欄 (11・12 番) を、選択中プロファイルへそのまま書く。
+    /// 出荷時の G502 X のプロファイル 2 ではここが `90 10` / `90 11` (G シフト側は音量 -/+)
+    /// で、ホイールの上下と見られる。記述子のボタン数 (11) の外なので UI からは触らない。
+    /// 書き込みは通常の編集と同じ経路 (原本バックアップ確認 → write_verified の読み戻し照合)。
+    pub fn set_wheel_slot_raw(&self, slot: usize, b: [u8; 4]) -> HubResult<()> {
+        if !(11..=12).contains(&slot) {
+            return Err(HubError::Invalid(format!("ホイール欄は 11 か 12: {slot}")));
+        }
+        if !self.can_write() {
+            return Err(HubError::Unsupported(WRITES_OFF));
+        }
+        self.edit(|p| {
+            p.set_button_raw(slot, b);
+            Ok(())
+        })
+    }
+
+    /// 選択中プロファイルのボタン欄 `slot` の生の 4 バイト (11・12 番の確認用)。
+    pub fn slot_raw(&self, slot: usize) -> HubResult<[u8; 4]> {
+        if slot > 12 {
+            return Err(HubError::Invalid(format!("欄の番号が大きすぎます: {slot}")));
+        }
+        Ok(self.load()?.current.button_raw(slot))
+    }
+
     fn brightness_range(&self) -> Option<(u16, u16)> {
         self.feats
             .lock()
@@ -1559,6 +1601,12 @@ pub fn load_profiles<L: Link>(
     let (current, in_user) = read_profile(ob, &dir, active)?;
     let mut names = vec![String::new(); count as usize];
     names[active as usize] = current.name();
+    // ほかの有効なプロファイルは名前の欄だけ読む (切替メニューの表示用)。
+    for (i, e) in dir.iter().enumerate().take(count as usize) {
+        if i != active as usize && e.enabled && e.sector < 0x0100 {
+            names[i] = ob.read_name(e.sector)?;
+        }
+    }
     Ok(Loaded {
         active,
         dir,
@@ -2868,6 +2916,42 @@ mod tests {
                 assert_eq!(&m.sectors[s], old, "sector {s:#06x} は変わらない");
             }
         }
+    }
+
+    #[test]
+    fn g502x_wheel_slots_sit_after_the_eleven_buttons() {
+        // 出荷時プロファイル 2: ボタン 11 個の後ろに `90 10` / `90 11`。
+        let (m, _) = g502x_mouse();
+        let mut p = Profile::new(m.sectors[&2].clone());
+        assert_eq!(p.button_raw(11), [0x90, 0x10, 0, 0]);
+        assert_eq!(p.button_raw(12), [0x90, 0x11, 0, 0]);
+        let old = p.raw.clone();
+        let buttons: Vec<_> = (0..11).map(|i| p.button(i)).collect();
+        p.set_button_raw(12, [0x80, 0x02, 0x00, 0x2c]);
+        p.seal();
+        let diff: Vec<usize> = (0..255).filter(|&i| p.raw[i] != old[i]).collect();
+        assert_eq!(diff, vec![0x50, 0x51, 0x53, 253, 254], "欄 12 と CRC だけ");
+        assert!(p.crc_ok());
+        assert_eq!((0..11).map(|i| p.button(i)).collect::<Vec<_>>(), buttons);
+    }
+
+    #[test]
+    fn g502x_names_of_other_enabled_profiles_are_read() {
+        let (mut m, d) = g502x_mouse();
+        let mut p2 = Profile::new(m.sectors[&2].clone());
+        p2.set_name("原神");
+        p2.seal();
+        m.sectors.insert(2, p2.raw.clone());
+        let mut pp = Hidpp::new(m, DEV_RECEIVER_SLOT1);
+        let mut ob = Onboard {
+            pp: &mut pp,
+            idx: ONBOARD_IDX,
+            sector_size: 255,
+        };
+        let l = load_profiles(&mut ob, &d).unwrap();
+        assert_eq!(l.active, 0);
+        // 選択中 (1) は空、有効な 2 は欄だけ読んで名前が出る、無効な 3–5 は読まない。
+        assert_eq!(l.names, vec!["", "原神", "", "", ""]);
     }
 
     #[test]

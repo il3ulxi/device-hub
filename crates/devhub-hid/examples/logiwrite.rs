@@ -21,9 +21,18 @@ fn verdict(ok: bool) -> &'static str {
     }
 }
 
+fn hexs(b: &[u8]) -> String {
+    b.iter()
+        .map(|x| format!("{x:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn main() {
     if std::env::args().len() < 3 {
-        println!("使い方: logiwrite [--profile n] [--stages a,b,c@n] [--key slot:mods:usage]...");
+        println!(
+            "使い方: logiwrite [--profile n] [--stages a,b,c@n] [--key slot:mods:usage] [--mouse slot:right] [--wheel 11|12:hex8]..."
+        );
         return;
     }
     // --device <名前の一部>: 対象 (既定は G502 X)。それ以外のデバイスには何も書かない。
@@ -184,6 +193,76 @@ fn main() {
                         m2.buttons[slot],
                         verdict(ok)
                     );
+                    all_ok &= ok;
+                }
+                // --mouse <ボタン番号>:<left|right|middle|back|forward>
+                "--mouse" => {
+                    let (s, name) = val.split_once(':').expect("slot:name");
+                    let slot: usize = s.parse().expect("slot");
+                    let f = match name {
+                        "left" => MouseFn::Left,
+                        "right" => MouseFn::Right,
+                        "middle" => MouseFn::Middle,
+                        "back" => MouseFn::Back,
+                        "forward" => MouseFn::Forward,
+                        other => panic!("不明なマウスボタン: {other}"),
+                    };
+                    let action = ButtonAction::Mouse(f);
+                    let r = d.apply(&Change::Button {
+                        slot,
+                        action: action.clone(),
+                    });
+                    let m2 = d.read().expect("read back").mouse.expect("mouse");
+                    let same_others =
+                        (0..ms.buttons.len()).all(|i| i == slot || ms.buttons[i] == m2.buttons[i]);
+                    let ok = r.is_ok() && m2.buttons[slot] == action && same_others;
+                    println!(
+                        "== button {slot}: {:?} -> {:?}: {r:?} {}",
+                        ms.buttons[slot],
+                        m2.buttons[slot],
+                        verdict(ok)
+                    );
+                    all_ok &= ok;
+                }
+                // --wheel <11|12>:<8 桁 hex> — 実験: ボタン欄の後ろのホイール欄を生で書く
+                "--wheel" => {
+                    let (s, hex) = val.split_once(':').expect("slot:hex");
+                    let slot: usize = s.parse().expect("slot");
+                    let v = u32::from_str_radix(hex, 16).expect("8 桁 hex");
+                    let b = v.to_be_bytes();
+                    let before = d.slot_raw(slot).expect("read slot");
+                    let r = d.set_wheel_slot_raw(slot, b);
+                    let now = d.slot_raw(slot).expect("read back slot");
+                    let m2 = d.read().expect("read back").mouse.expect("mouse");
+                    let same_buttons = m2.buttons == ms.buttons;
+                    let ok = r.is_ok() && now == b && same_buttons;
+                    println!(
+                        "== wheel slot {slot}: {} -> {}: {r:?} ボタン 0-10 不変={same_buttons} {}",
+                        hexs(&before),
+                        hexs(&now),
+                        verdict(ok)
+                    );
+                    all_ok &= ok;
+                }
+                // --name <名前>: 選択中プロファイルの名前 (UTF-16LE 23 文字まで)
+                "--name" => {
+                    let i = s.profile.active as usize;
+                    let before = s.profile.names.get(i).cloned().unwrap_or_default();
+                    let r = d.apply(&Change::ProfileName {
+                        index: s.profile.active,
+                        name: val.clone(),
+                    });
+                    let s2 = d.read().expect("read back");
+                    let now = s2.profile.names.get(i).cloned().unwrap_or_default();
+                    let m2 = s2.mouse.expect("mouse");
+                    let same = m2.buttons == ms.buttons && m2.stages == ms.stages;
+                    let ok = r.is_ok() && now == val && same;
+                    println!(
+                        "== name (profile {}) {before:?} -> {now:?}: {r:?} ボタン・DPI 不変={same} {}",
+                        i + 1,
+                        verdict(ok)
+                    );
+                    println!("   names: {:?}", s2.profile.names);
                     all_ok &= ok;
                 }
                 // --polling <Hz>
