@@ -40,9 +40,8 @@ pub const REPORT_SHORT: u8 = 0x10;
 pub const REPORT_LONG: u8 = 0x11;
 pub const LONG_LEN: usize = 20;
 /// 書き込み (プロファイル編集・プロファイル切替・モード変更・復元) を有効にするか。
-/// 既定は false — `apply` と書き込みを伴う action は送信前に拒否し、caps にも出さない。
-/// G502 X LIGHTSPEED で「読む → 書く → 読み戻して一致 → 抜き差し後も保持」を
-/// 確認するまでは、検証用 example が明示的に有効にしたときだけ書ける。
+/// 既定は false — 実機確認済みの機種 (`VERIFIED_NAME`) 以外では、`apply` と書き込みを伴う
+/// action を送信前に拒否し、caps にも出さない。検証用 example はこれを true にして試す。
 static WRITES: AtomicBool = AtomicBool::new(false);
 
 /// 書き込みを有効/無効にする (ドライバを開く前に呼ぶ — caps は開いた時点で決まる)。
@@ -53,6 +52,9 @@ pub fn set_writes_enabled(on: bool) {
 fn writes_enabled() -> bool {
     WRITES.load(Ordering::Relaxed)
 }
+
+/// 書き込みを実機で確認した機種の名前 (0x0005)。この機種だけ既定で書ける。
+const VERIFIED_NAME: &str = "G502 X LIGHTSPEED";
 
 const WRITES_OFF: &str = "書き込み (この機種では実機確認が済むまで無効)";
 /// 有線直結の device index。
@@ -1036,6 +1038,8 @@ struct Feats {
     mode: Option<u8>,
     /// 0x0003 の unit ID (16 進 8 桁)。原本バックアップのフォルダ名に使う。
     unit: Option<String>,
+    /// 書き込みを実機で確認した機種か (docs/LOGITECH_G502X.md)。
+    verified: bool,
 }
 
 pub struct LogiDriver {
@@ -1314,6 +1318,10 @@ impl LogiDriver {
         let fw = read_fw(&mut pp);
         drop(pp);
 
+        // 書き込みを実機確認したのは G502 X LIGHTSPEED (5 プロファイル・255 B セクタ) だけ。
+        f.verified = name.as_deref() == Some(VERIFIED_NAME)
+            && f.onboard
+                .is_some_and(|d| d.profile_count == 5 && d.sector_size == 255);
         let caps = build_caps(&f);
         *self.caps.lock().unwrap_or_else(|p| p.into_inner()) = caps;
         *self.feats.lock().unwrap_or_else(|p| p.into_inner()) = f.clone();
@@ -1408,6 +1416,16 @@ impl LogiDriver {
         self.with_onboard("プロファイル書き込み", move |ob, desc| {
             commit(ob, desc, &l)
         })
+    }
+
+    /// 書き込んでよいか: 実機確認済みの機種か、検証用に明示的に有効化されたとき。
+    fn can_write(&self) -> bool {
+        writes_enabled()
+            || self
+                .feats
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .verified
     }
 
     /// この個体の原本バックアップ先。
@@ -1755,7 +1773,7 @@ fn build_caps(f: &Feats) -> Capabilities {
             "全セクタを読んで PC に保存します (読み取りのみ。保存済みの原本は上書きしません)",
         ),
     );
-    if writes_enabled() {
+    if writes_enabled() || f.verified {
         c.actions.push(
             ActionSpec::new(
                 "restore_original",
@@ -1882,7 +1900,7 @@ impl DeviceDriver for LogiDriver {
     }
 
     fn apply(&self, change: &Change) -> HubResult<()> {
-        if !writes_enabled() {
+        if !self.can_write() {
             return Err(HubError::Unsupported(WRITES_OFF));
         }
         let (dmin, dmax) = self
@@ -1970,7 +1988,7 @@ impl DeviceDriver for LogiDriver {
     fn run_action(&self, id: &str, _file: Option<&std::path::Path>) -> HubResult<ActionOutcome> {
         match id {
             "restore_profile" => {
-                if !writes_enabled() {
+                if !self.can_write() {
                     return Err(HubError::Unsupported(WRITES_OFF));
                 }
                 let l = self.load()?;
@@ -2001,7 +2019,7 @@ impl DeviceDriver for LogiDriver {
                 })
             }
             "restore_original" => {
-                if !writes_enabled() {
+                if !self.can_write() {
                     return Err(HubError::Unsupported(WRITES_OFF));
                 }
                 let dir = self.original_dir()?;
@@ -2014,7 +2032,7 @@ impl DeviceDriver for LogiDriver {
                 })
             }
             "onboard_mode" => {
-                if !writes_enabled() {
+                if !self.can_write() {
                     return Err(HubError::Unsupported(WRITES_OFF));
                 }
                 // setMode(1) → getMode で確認。プロファイルの中身は変えない。

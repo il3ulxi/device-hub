@@ -2,7 +2,7 @@
 //! `cargo run -p devhub-hid --example logiinfo`
 //!
 //! G502 X LIGHTSPEED の有線 (046d:c098) と LIGHTSPEED 受信機 (046d:c547) を開く。
-//! 書き込みは送らない。最後に `apply` が拒否されること (書き込み無効) も確かめる。
+//! 書き込みは送らない (`--backup` も読み取りだけ)。
 
 use devhub_core::backend::DeviceDriver;
 use devhub_core::model::*;
@@ -154,12 +154,5 @@ fn main() {
                 Err(e) => println!("== backup 失敗: {e:?}"),
             }
         }
-        // 書き込みが無効であること: 送信前に拒否される。
-        let r = d.apply(&Change::Setting {
-            id: "polling".into(),
-            value: SettingValue::Choice(1000),
-        });
-        println!("== apply は拒否されるはず: {r:?}");
-        assert!(r.is_err(), "writes must be disabled");
     }
 }

@@ -151,6 +151,27 @@ fn main() {
                     );
                     all_ok &= ok;
                 }
+                // --polling <Hz>
+                "--polling" => {
+                    let hz: i64 = val.parse().expect("hz");
+                    let r = d.apply(&Change::Setting {
+                        id: "polling".into(),
+                        value: SettingValue::Choice(hz as _),
+                    });
+                    let now = d
+                        .read()
+                        .expect("read back")
+                        .settings
+                        .get("polling")
+                        .cloned();
+                    let ok = r.is_ok() && now == Some(SettingValue::Choice(hz as _));
+                    println!(
+                        "== polling {:?} -> {now:?}: {r:?} {}",
+                        s.settings.get("polling"),
+                        verdict(ok)
+                    );
+                    all_ok &= ok;
+                }
                 other => panic!("不明な引数: {other}"),
             }
             if !all_ok {
