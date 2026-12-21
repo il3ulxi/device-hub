@@ -3,8 +3,9 @@
 //!
 //! G502 X LIGHTSPEED (有線 046d:c098 / 受信機 046d:c547 の先) だけを対象にする。
 //! 書く前に原本バックアップがそろっていることを確かめる (無ければ取る)。
-//! 送るのは 0x8100 の fn6/fn7/fn8 (選択中プロファイルのセクタ 1 つ) と読み戻し、
-//! `--profile` を指定したときの fn3 (setCurrentProfile) だけ。setMode は送らない。
+//! 送るのは 0x8100 の fn6/fn7/fn8 (選択中プロファイルのセクタ 1 つ。`--enable-profile` のときは
+//! ディレクトリのセクタ 0) と読み戻し、`--profile` を指定したときの fn3 (setCurrentProfile) だけ。
+//! setMode は送らない。
 
 use devhub_core::backend::DeviceDriver;
 use devhub_core::model::*;
@@ -131,6 +132,17 @@ fn main() {
             let ms = s.mouse.clone().expect("mouse state");
             match args[k].as_str() {
                 // --profile <0 始まり>: 0x8100 fn3 setCurrentProfile
+                // --enable-profile <0 始まり>: ディレクトリ (セクタ 0) で無効のプロファイルを有効にする。
+                "--enable-profile" => {
+                    let n: u8 = val.parse().expect("profile");
+                    let r = d.enable_profile(n);
+                    let names = d.read().expect("read back").profile.names;
+                    println!(
+                        "== enable profile {n}: {r:?} 名前={names:?} {}",
+                        verdict(r.is_ok())
+                    );
+                    all_ok &= r.is_ok();
+                }
                 "--profile" => {
                     let n: u8 = val.parse().expect("profile");
                     let r = d.apply(&Change::Profile(n));

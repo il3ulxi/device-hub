@@ -1480,6 +1480,47 @@ impl LogiDriver {
         })
     }
 
+    /// ディレクトリ (セクタ 0) で、無効になっているプロファイル `index` (0 始まり) を有効にする。
+    /// 指し先がユーザー領域のセクタで、そのセクタの CRC が正しいときだけ書く
+    /// (G502 X の出荷時はプロファイル 3–5 が無効で、セクタ 3–5 に出荷時の中身がある)。
+    /// 書き込みは原本バックアップ確認 → write_verified (全体の読み戻し照合)。
+    pub fn enable_profile(&self, index: u8) -> HubResult<()> {
+        if !self.can_write() {
+            return Err(HubError::Unsupported(WRITES_OFF));
+        }
+        let l = self.load()?;
+        let Some(e) = l.dir.get(index as usize).copied() else {
+            return Err(HubError::Invalid(format!(
+                "プロファイル番号が範囲外: {index}"
+            )));
+        };
+        if e.enabled {
+            return Ok(());
+        }
+        if !l.dir_valid {
+            return Err(HubError::Unsupported("ディレクトリの CRC が正しくない"));
+        }
+        if e.sector == SECTOR_DIRECTORY || e.sector >= 0x0100 {
+            return Err(HubError::Unsupported("ユーザー領域のセクタを指していない"));
+        }
+        self.ensure_backup()?;
+        let mut dir = l.dir.clone();
+        dir[index as usize].enabled = true;
+        self.with_onboard("プロファイルの有効化", move |ob, desc| {
+            let raw = ob.read_sector(e.sector)?;
+            if !sector_crc_ok(&raw) {
+                return Err(PpError::Io(format!(
+                    "セクタ {:#06x} の CRC が正しくないので有効にしません",
+                    e.sector
+                )));
+            }
+            ob.write_verified(
+                SECTOR_DIRECTORY,
+                &build_directory(&dir, desc.sector_size as usize),
+            )
+        })
+    }
+
     /// 選択中プロファイルのボタン欄 `slot` の生の 4 バイト (11・12 番の確認用)。
     pub fn slot_raw(&self, slot: usize) -> HubResult<[u8; 4]> {
         if slot > 12 {
